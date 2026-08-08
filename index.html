@@ -1,0 +1,754 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>籌碼盤整篩選器</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { margin: 0; background:#0A0C0F; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const { useState, useCallback, useMemo } = React;
+
+
+// ---------- Default watchlist: Taiwan AI supply-chain names ----------
+const DEFAULT_STOCKS = [
+  { id: "3037", name: "欣興", sector: "ABF載板" },
+  { id: "8046", name: "南電", sector: "ABF載板" },
+  { id: "3189", name: "景碩", sector: "ABF載板" },
+  { id: "2408", name: "南亞科", sector: "記憶體" },
+  { id: "2344", name: "華邦電", sector: "記憶體" },
+  { id: "6770", name: "力積電", sector: "記憶體" },
+  { id: "2337", name: "旺宏", sector: "記憶體" },
+  { id: "8299", name: "群聯", sector: "記憶體" },
+  { id: "3661", name: "世芯-KY", sector: "IC設計/ASIC" },
+  { id: "2454", name: "聯發科", sector: "IC設計/ASIC" },
+  { id: "2382", name: "廣達", sector: "AI伺服器" },
+  { id: "6669", name: "緯穎", sector: "AI伺服器" },
+  { id: "2356", name: "英業達", sector: "AI伺服器" },
+  { id: "3017", name: "奇鋐", sector: "散熱" },
+  { id: "3324", name: "雙鴻", sector: "散熱" },
+];
+
+const SECTOR_COLORS = {
+  "ABF載板": "#5EEAD4",
+  "記憶體": "#93C5FD",
+  "IC設計/ASIC": "#FDE68A",
+  "AI伺服器": "#FCA5A5",
+  "散熱": "#C4B5FD",
+  "自訂": "#D4D4D8",
+};
+
+function fmtDate(d) {
+  return d.toISOString().slice(0, 10);
+}
+
+function parseWatchlist(text) {
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [id, name, sector] = line.split(",").map((s) => (s || "").trim());
+      return { id, name: name || id, sector: sector || "自訂" };
+    })
+    .filter((s) => s.id);
+}
+
+async function runWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let idx = 0;
+  async function next() {
+    while (idx < items.length) {
+      const cur = idx++;
+      try {
+        results[cur] = await worker(items[cur]);
+      } catch (e) {
+        results[cur] = { error: e.message || String(e) };
+      }
+    }
+  }
+  const runners = Array.from({ length: Math.min(limit, items.length) }, next);
+  await Promise.all(runners);
+  return results;
+}
+
+async function fetchStock(stock, startDate, endDate, token) {
+  const base = "https://api.finmindtrade.com/api/v4/data";
+  const tokenParam = token ? `&token=${encodeURIComponent(token)}` : "";
+  const priceUrl = `${base}?dataset=TaiwanStockPrice&data_id=${stock.id}&start_date=${startDate}&end_date=${endDate}${tokenParam}`;
+  const chipUrl = `${base}?dataset=TaiwanStockInstitutionalInvestorsBuySell&data_id=${stock.id}&start_date=${startDate}&end_date=${endDate}${tokenParam}`;
+
+  const [priceRes, chipRes] = await Promise.all([fetch(priceUrl), fetch(chipUrl)]);
+  const priceJson = await priceRes.json();
+  const chipJson = await chipRes.json();
+
+  if (priceJson.status !== 200) throw new Error(priceJson.msg || "價格資料取得失敗");
+  if (chipJson.status !== 200) throw new Error(chipJson.msg || "籌碼資料取得失敗");
+
+  return { price: priceJson.data || [], chip: chipJson.data || [] };
+}
+
+function computeMetrics(stock, raw, lookback) {
+  const prices = [...raw.price].sort((a, b) => (a.date < b.date ? -1 : 1)).slice(-lookback);
+  if (prices.length < 5) return { ...stock, insufficient: true };
+
+  const dates = prices.map((p) => p.date);
+  const closes = prices.map((p) => Number(p.close));
+  const highs = prices.map((p) => Number(p.max));
+  const lows = prices.map((p) => Number(p.min));
+  const periodHigh = Math.max(...highs);
+  const periodLow = Math.min(...lows);
+  const consolidationPct = ((periodHigh - periodLow) / periodLow) * 100;
+  const lastClose = closes[closes.length - 1];
+  const firstClose = closes[0];
+  const priceChangePct = ((lastClose - firstClose) / firstClose) * 100;
+
+  const netByDate = {};
+  for (const row of raw.chip) {
+    const net = (Number(row.buy) || 0) - (Number(row.sell) || 0);
+    netByDate[row.date] = (netByDate[row.date] || 0) + net;
+  }
+  const nets = dates.map((d) => netByDate[d] || 0);
+  const totalNetLots = nets.reduce((a, b) => a + b, 0) / 1000;
+  const positiveDays = nets.filter((n) => n > 0).length;
+  const totalDays = nets.length;
+  const positiveRatio = totalDays ? positiveDays / totalDays : 0;
+  const maxAbsNet = Math.max(1, ...nets.map((n) => Math.abs(n)));
+
+  return {
+    ...stock,
+    dates,
+    closes,
+    nets,
+    maxAbsNet,
+    lastClose,
+    priceChangePct,
+    consolidationPct,
+    totalNetLots,
+    positiveDays,
+    totalDays,
+    positiveRatio,
+  };
+}
+
+const HOLD_DAYS = [5, 10, 20];
+
+function computeBacktestSignals(stock, raw, lookback, consolThreshold) {
+  const prices = [...raw.price].sort((a, b) => (a.date < b.date ? -1 : 1));
+  const maxHold = Math.max(...HOLD_DAYS);
+  if (prices.length < lookback + 5) return [];
+
+  const dates = prices.map((p) => p.date);
+  const closes = prices.map((p) => Number(p.close));
+  const highs = prices.map((p) => Number(p.max));
+  const lows = prices.map((p) => Number(p.min));
+
+  const netByDate = {};
+  for (const row of raw.chip) {
+    const net = (Number(row.buy) || 0) - (Number(row.sell) || 0);
+    netByDate[row.date] = (netByDate[row.date] || 0) + net;
+  }
+  const nets = dates.map((d) => netByDate[d] || 0);
+
+  const signals = [];
+  let prevMatch = false;
+  for (let i = lookback - 1; i < prices.length; i++) {
+    const winHighs = highs.slice(i - lookback + 1, i + 1);
+    const winLows = lows.slice(i - lookback + 1, i + 1);
+    const winNets = nets.slice(i - lookback + 1, i + 1);
+    const periodHigh = Math.max(...winHighs);
+    const periodLow = Math.min(...winLows);
+    const consolidationPct = ((periodHigh - periodLow) / periodLow) * 100;
+    const totalNetLots = winNets.reduce((a, b) => a + b, 0) / 1000;
+    const positiveDays = winNets.filter((n) => n > 0).length;
+    const positiveRatio = positiveDays / winNets.length;
+    const isMatch = consolidationPct <= consolThreshold && totalNetLots > 0;
+
+    if (isMatch && !prevMatch) {
+      const entryClose = closes[i];
+      const fwd = {};
+      for (const h of HOLD_DAYS) {
+        const idx = i + h;
+        fwd[h] = idx < closes.length ? ((closes[idx] - entryClose) / entryClose) * 100 : null;
+      }
+      signals.push({
+        stockId: stock.id,
+        name: stock.name,
+        sector: stock.sector,
+        date: dates[i],
+        entryClose,
+        consolidationPct,
+        positiveRatio,
+        totalNetLots,
+        fwd,
+      });
+    }
+    prevMatch = isMatch;
+  }
+  return signals;
+}
+
+function summarizeSignals(allSignals) {
+  const summary = {};
+  for (const h of HOLD_DAYS) {
+    const vals = allSignals.map((s) => s.fwd[h]).filter((v) => v !== null && v !== undefined);
+    const wins = vals.filter((v) => v > 0).length;
+    summary[h] = {
+      count: vals.length,
+      winRate: vals.length ? (wins / vals.length) * 100 : null,
+      avgReturn: vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null,
+    };
+  }
+  return summary;
+}
+
+function Sparkline({ values, width = 96, height = 28, color = "#5EEAD4" }) {
+  if (!values || values.length < 2) return null;
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const range = max - min || 1;
+  const pts = values
+    .map((v, i) => {
+      const x = (i / (values.length - 1)) * width;
+      const y = height - ((v - min) / range) * height;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+  return (
+    <svg width={width} height={height} className="overflow-visible">
+      <polyline points={pts} fill="none" stroke={color} strokeWidth="1.6" strokeLinejoin="round" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function ChipBar({ nets, maxAbsNet }) {
+  return (
+    <div className="flex items-end gap-[1.5px] h-7">
+      {nets.map((n, i) => {
+        const h = Math.max(2, (Math.abs(n) / maxAbsNet) * 28);
+        const positive = n > 0;
+        return (
+          <div
+            key={i}
+            title={`${n > 0 ? "+" : ""}${Math.round(n / 1000)} 張`}
+            style={{
+              height: `${h}px`,
+              width: "3px",
+              background: positive ? "#34D399" : n < 0 ? "#F87171" : "#3F3F46",
+              opacity: n === 0 ? 0.3 : 0.9,
+              borderRadius: "1px",
+            }}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+function App() {
+  const [watchlistText, setWatchlistText] = useState(
+    DEFAULT_STOCKS.map((s) => `${s.id},${s.name},${s.sector}`).join("\n")
+  );
+  const [lookback, setLookback] = useState(20);
+  const [consolThreshold, setConsolThreshold] = useState(10);
+  const [token, setToken] = useState("");
+  const [showSettings, setShowSettings] = useState(false);
+  const [onlyMatches, setOnlyMatches] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState({ done: 0, total: 0 });
+  const [results, setResults] = useState([]);
+  const [lastRun, setLastRun] = useState(null);
+  const [sortKey, setSortKey] = useState("consolidationPct");
+  const [sortDir, setSortDir] = useState("asc");
+  const [globalError, setGlobalError] = useState("");
+
+  const [backtestMonths, setBacktestMonths] = useState(6);
+  const [backtestLoading, setBacktestLoading] = useState(false);
+  const [backtestProgress, setBacktestProgress] = useState({ done: 0, total: 0 });
+  const [backtestSignals, setBacktestSignals] = useState(null);
+  const [backtestError, setBacktestError] = useState("");
+  const [backtestSortDir, setBacktestSortDir] = useState("desc");
+  const [showBacktest, setShowBacktest] = useState(false);
+
+  const runScreen = useCallback(async () => {
+    setLoading(true);
+    setGlobalError("");
+    const stocks = parseWatchlist(watchlistText);
+    if (stocks.length === 0) {
+      setGlobalError("清單是空的，請至少輸入一檔股票代號");
+      setLoading(false);
+      return;
+    }
+    setProgress({ done: 0, total: stocks.length });
+
+    const end = new Date();
+    const start = new Date();
+    start.setDate(start.getDate() - Math.ceil(lookback * 1.7) - 5);
+    const startDate = fmtDate(start);
+    const endDate = fmtDate(end);
+
+    let done = 0;
+    const out = await runWithConcurrency(stocks, 4, async (stock) => {
+      try {
+        const raw = await fetchStock(stock, startDate, endDate, token.trim());
+        done += 1;
+        setProgress({ done, total: stocks.length });
+        return computeMetrics(stock, raw, lookback);
+      } catch (e) {
+        done += 1;
+        setProgress({ done, total: stocks.length });
+        return { ...stock, error: e.message || String(e) };
+      }
+    });
+
+    setResults(out);
+    setLastRun(new Date());
+    setLoading(false);
+  }, [watchlistText, lookback, token]);
+
+  const runBacktest = useCallback(async () => {
+    setBacktestLoading(true);
+    setBacktestError("");
+    setShowBacktest(true);
+    const stocks = parseWatchlist(watchlistText);
+    if (stocks.length === 0) {
+      setBacktestError("清單是空的，請至少輸入一檔股票代號");
+      setBacktestLoading(false);
+      return;
+    }
+    setBacktestProgress({ done: 0, total: stocks.length });
+
+    const end = new Date();
+    const start = new Date();
+    start.setDate(start.getDate() - backtestMonths * 31 - Math.ceil(lookback * 1.7) - 10);
+    const startDate = fmtDate(start);
+    const endDate = fmtDate(end);
+
+    let done = 0;
+    const perStock = await runWithConcurrency(stocks, 4, async (stock) => {
+      try {
+        const raw = await fetchStock(stock, startDate, endDate, token.trim());
+        done += 1;
+        setBacktestProgress({ done, total: stocks.length });
+        return computeBacktestSignals(stock, raw, lookback, consolThreshold);
+      } catch (e) {
+        done += 1;
+        setBacktestProgress({ done, total: stocks.length });
+        return [];
+      }
+    });
+
+    const allSignals = perStock.flat();
+    setBacktestSignals(allSignals);
+    setBacktestLoading(false);
+  }, [watchlistText, lookback, consolThreshold, backtestMonths, token]);
+
+  const backtestSummary = useMemo(() => (backtestSignals ? summarizeSignals(backtestSignals) : null), [backtestSignals]);
+
+  const sortedSignals = useMemo(() => {
+    if (!backtestSignals) return [];
+    const dir = backtestSortDir === "asc" ? 1 : -1;
+    return [...backtestSignals].sort((a, b) => (a.date > b.date ? dir : a.date < b.date ? -dir : 0));
+  }, [backtestSignals, backtestSortDir]);
+
+  const sorted = useMemo(() => {
+    const valid = results.filter((r) => !r.error && !r.insufficient);
+    const invalid = results.filter((r) => r.error || r.insufficient);
+    const dir = sortDir === "asc" ? 1 : -1;
+    valid.sort((a, b) => {
+      const av = a[sortKey] ?? 0;
+      const bv = b[sortKey] ?? 0;
+      return av > bv ? dir : av < bv ? -dir : 0;
+    });
+    const filtered = onlyMatches
+      ? valid.filter((r) => r.consolidationPct <= consolThreshold && r.totalNetLots > 0)
+      : valid;
+    return { rows: filtered, invalid };
+  }, [results, sortKey, sortDir, onlyMatches, consolThreshold]);
+
+  const matchCount = useMemo(
+    () => results.filter((r) => !r.error && !r.insufficient && r.consolidationPct <= consolThreshold && r.totalNetLots > 0).length,
+    [results, consolThreshold]
+  );
+
+  function toggleSort(key) {
+    if (sortKey === key) {
+      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+    } else {
+      setSortKey(key);
+      setSortDir("asc");
+    }
+  }
+
+  const Th = ({ label, k, className = "" }) => (
+    <th
+      className={`px-2 py-2 text-left text-[11px] font-medium text-zinc-500 tracking-wide cursor-pointer select-none hover:text-zinc-300 whitespace-nowrap ${className}`}
+      onClick={() => toggleSort(k)}
+    >
+      <span className="inline-flex items-center gap-0.5">
+        {label}
+        {sortKey === k && (sortDir === "asc" ? <span>▴</span> : <span>▾</span>)}
+      </span>
+    </th>
+  );
+
+  return (
+    <div className="min-h-screen bg-[#0A0C0F] text-zinc-200" style={{ fontFamily: "'Inter', system-ui, sans-serif" }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap');
+        .mono { font-family: 'JetBrains Mono', ui-monospace, monospace; }
+      `}</style>
+
+      <div className="max-w-5xl mx-auto px-4 py-6 sm:py-8">
+        {/* Header */}
+        <div className="flex items-start justify-between gap-4 mb-1">
+          <div>
+            <h1 className="text-lg sm:text-xl font-bold text-zinc-50 tracking-tight">籌碼盤整篩選器</h1>
+            <p className="text-xs text-zinc-500 mt-0.5">台股 AI 供應鏈 · 價格盤整 × 法人吸籌交叉檢查</p>
+          </div>
+          <button
+            onClick={() => setShowSettings((s) => !s)}
+            className="shrink-0 p-2 rounded-lg border border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:border-zinc-700 transition-colors"
+          >
+            <span>⚙</span>
+          </button>
+        </div>
+
+        {/* Settings panel */}
+        {showSettings && (
+          <div className="mt-4 rounded-xl border border-zinc-800 bg-[#101318] p-4 space-y-4">
+            <div>
+              <label className="text-xs text-zinc-500 mb-1 block">追蹤清單（代號,名稱,分類 — 每行一檔）</label>
+              <textarea
+                value={watchlistText}
+                onChange={(e) => setWatchlistText(e.target.value)}
+                rows={6}
+                className="w-full mono text-xs bg-[#0A0C0F] border border-zinc-800 rounded-lg p-2.5 text-zinc-300 focus:outline-none focus:border-zinc-600 resize-y"
+              />
+              <button
+                onClick={() => setWatchlistText(DEFAULT_STOCKS.map((s) => `${s.id},${s.name},${s.sector}`).join("\n"))}
+                className="mt-1.5 text-[11px] text-zinc-500 hover:text-zinc-300 underline underline-offset-2"
+              >
+                重設為預設清單
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div>
+                <label className="text-[11px] text-zinc-500 block mb-1">回看交易日</label>
+                <select
+                  value={lookback}
+                  onChange={(e) => setLookback(Number(e.target.value))}
+                  className="w-full bg-[#0A0C0F] border border-zinc-800 rounded-lg px-2 py-1.5 text-xs text-zinc-200"
+                >
+                  {[15, 20, 25, 30].map((n) => (
+                    <option key={n} value={n}>
+                      {n} 日
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="text-[11px] text-zinc-500 block mb-1">盤整幅度上限 %</label>
+                <input
+                  type="number"
+                  value={consolThreshold}
+                  onChange={(e) => setConsolThreshold(Number(e.target.value))}
+                  className="w-full bg-[#0A0C0F] border border-zinc-800 rounded-lg px-2 py-1.5 text-xs text-zinc-200"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] text-zinc-500 block mb-1">FinMind Token（選填）</label>
+                <input
+                  type="password"
+                  value={token}
+                  onChange={(e) => setToken(e.target.value)}
+                  placeholder="留空使用免費額度"
+                  className="w-full bg-[#0A0C0F] border border-zinc-800 rounded-lg px-2 py-1.5 text-xs text-zinc-200 placeholder:text-zinc-600"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] text-zinc-500 block mb-1">回測期間</label>
+                <select
+                  value={backtestMonths}
+                  onChange={(e) => setBacktestMonths(Number(e.target.value))}
+                  className="w-full bg-[#0A0C0F] border border-zinc-800 rounded-lg px-2 py-1.5 text-xs text-zinc-200"
+                >
+                  {[3, 6, 12].map((n) => (
+                    <option key={n} value={n}>
+                      近 {n} 個月
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <p className="text-[11px] text-zinc-600 leading-relaxed">
+              資料來源為 FinMind 公開 API。免費額度有請求次數限制，若股票數量多或頻繁查詢遇到錯誤，建議到 finmindtrade.com 註冊免費 token 填入上方欄位。
+            </p>
+          </div>
+        )}
+
+        {/* Controls */}
+        <div className="mt-4 flex flex-wrap items-center gap-2.5">
+          <button
+            onClick={runScreen}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 bg-zinc-100 text-zinc-900 text-xs font-semibold px-3.5 py-2 rounded-lg hover:bg-white transition-colors disabled:opacity-50"
+          >
+            <span className={`inline-block ${loading ? "animate-spin" : ""}`}>⟳</span>
+            {loading ? `查詢中 ${progress.done}/${progress.total}` : "開始篩選"}
+          </button>
+
+          <button
+            onClick={runBacktest}
+            disabled={backtestLoading}
+            className="inline-flex items-center gap-1.5 border border-zinc-700 text-zinc-200 text-xs font-semibold px-3.5 py-2 rounded-lg hover:border-zinc-500 hover:bg-zinc-900 transition-colors disabled:opacity-50"
+          >
+            <span className={`inline-block ${backtestLoading ? "animate-spin" : ""}`}>◷</span>
+            {backtestLoading ? `回測中 ${backtestProgress.done}/${backtestProgress.total}` : `歷史回測（近${backtestMonths}月）`}
+          </button>
+
+          <label className="inline-flex items-center gap-1.5 text-xs text-zinc-400 cursor-pointer">
+            <input type="checkbox" checked={onlyMatches} onChange={(e) => setOnlyMatches(e.target.checked)} className="accent-emerald-400" />
+            只顯示符合雙條件
+          </label>
+
+          {results.length > 0 && (
+            <span className="text-xs text-zinc-500">
+              符合條件 <span className="text-emerald-400 font-semibold mono">{matchCount}</span> / {results.filter((r) => !r.error && !r.insufficient).length} 檔
+            </span>
+          )}
+
+          {lastRun && <span className="text-[11px] text-zinc-600 ml-auto">更新於 {lastRun.toLocaleTimeString("zh-TW")}</span>}
+        </div>
+
+        {globalError && (
+          <div className="mt-3 flex items-center gap-2 text-xs text-red-400 bg-red-950/30 border border-red-900/50 rounded-lg px-3 py-2">
+            <span>⚠</span>
+            {globalError}
+          </div>
+        )}
+
+        {/* Empty state */}
+        {results.length === 0 && !loading && (
+          <div className="mt-10 text-center text-zinc-600 text-sm">
+            按「開始篩選」抓取清單中每檔股票近 {lookback} 個交易日的價格與三大法人買賣超資料
+          </div>
+        )}
+
+        {/* Table */}
+        {results.length > 0 && (
+          <div className="mt-5 rounded-xl border border-zinc-800 overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse">
+                <thead>
+                  <tr className="border-b border-zinc-800 bg-[#0D1014]">
+                    <Th label="股票" k="name" />
+                    <Th label="收盤" k="lastClose" />
+                    <Th label="期間漲跌%" k="priceChangePct" />
+                    <Th label="盤整幅度%" k="consolidationPct" />
+                    <th className="px-2 py-2 text-left text-[11px] font-medium text-zinc-500">走勢</th>
+                    <Th label="合計買超(張)" k="totalNetLots" />
+                    <Th label="買超天數比" k="positiveRatio" />
+                    <th className="px-2 py-2 text-left text-[11px] font-medium text-zinc-500">籌碼</th>
+                    <th className="px-2 py-2 text-left text-[11px] font-medium text-zinc-500">符合</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sorted.rows.map((r) => {
+                    const isMatch = r.consolidationPct <= consolThreshold && r.totalNetLots > 0;
+                    return (
+                      <tr
+                        key={r.id}
+                        className={`border-b border-zinc-900 last:border-0 hover:bg-zinc-900/30 transition-colors ${
+                          isMatch ? "bg-emerald-950/20" : ""
+                        }`}
+                      >
+                        <td className="px-2 py-2.5 whitespace-nowrap">
+                          <div className="text-sm text-zinc-100 font-medium">{r.name}</div>
+                          <div className="flex items-center gap-1.5 text-[10px] text-zinc-500 mono">
+                            <span>{r.id}</span>
+                            <span className="w-1 h-1 rounded-full" style={{ background: SECTOR_COLORS[r.sector] || "#71717A" }} />
+                            <span>{r.sector}</span>
+                          </div>
+                        </td>
+                        <td className="px-2 py-2.5 mono text-xs text-zinc-200">{r.lastClose?.toFixed(2)}</td>
+                        <td className={`px-2 py-2.5 mono text-xs ${r.priceChangePct >= 0 ? "text-emerald-400" : "text-red-400"}`}>
+                          <span className="inline-flex items-center gap-0.5">
+                            {r.priceChangePct >= 0 ? <span>▲</span> : <span>▼</span>}
+                            {r.priceChangePct >= 0 ? "+" : ""}
+                            {r.priceChangePct.toFixed(1)}%
+                          </span>
+                        </td>
+                        <td className="px-2 py-2.5 mono text-xs">
+                          <span className={r.consolidationPct <= consolThreshold ? "text-cyan-300" : "text-zinc-400"}>
+                            {r.consolidationPct.toFixed(1)}%
+                          </span>
+                        </td>
+                        <td className="px-2 py-2.5">
+                          <Sparkline values={r.closes} color={r.priceChangePct >= 0 ? "#5EEAD4" : "#FCA5A5"} />
+                        </td>
+                        <td className={`px-2 py-2.5 mono text-xs ${r.totalNetLots >= 0 ? "text-emerald-400" : "text-red-400"}`}>
+                          {r.totalNetLots >= 0 ? "+" : ""}
+                          {Math.round(r.totalNetLots).toLocaleString()}
+                        </td>
+                        <td className="px-2 py-2.5 mono text-xs text-zinc-300">
+                          {r.positiveDays}/{r.totalDays}
+                          <span className="text-zinc-600"> ({Math.round(r.positiveRatio * 100)}%)</span>
+                        </td>
+                        <td className="px-2 py-2.5">
+                          <ChipBar nets={r.nets} maxAbsNet={r.maxAbsNet} />
+                        </td>
+                        <td className="px-2 py-2.5">
+                          {isMatch && <span className="text-emerald-400">✓</span>}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {sorted.invalid.length > 0 && (
+              <div className="border-t border-zinc-800 bg-[#0D1014] px-3 py-2 space-y-1">
+                {sorted.invalid.map((r) => (
+                  <div key={r.id} className="text-[11px] text-zinc-600 flex items-center gap-1.5">
+                    <span className="text-zinc-700 shrink-0">⚠</span>
+                    {r.name} ({r.id}) — {r.error || "資料不足"}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Backtest section */}
+        {showBacktest && (
+          <div className="mt-8">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="text-sm font-semibold text-zinc-200 flex items-center gap-1.5">
+                <span className="text-zinc-500">◷</span>
+                歷史回測結果
+              </h2>
+              <button onClick={() => setShowBacktest(false)} className="text-zinc-600 hover:text-zinc-300">
+                <span>✕</span>
+              </button>
+            </div>
+
+            {backtestError && (
+              <div className="flex items-center gap-2 text-xs text-red-400 bg-red-950/30 border border-red-900/50 rounded-lg px-3 py-2 mb-3">
+                <span>⚠</span>
+                {backtestError}
+              </div>
+            )}
+
+            {backtestLoading && backtestSignals === null && (
+              <div className="text-center text-zinc-600 text-sm py-8">
+                正在掃描近 {backtestMonths} 個月的歷史資料，尋找過去符合條件的訊號…
+              </div>
+            )}
+
+            {backtestSummary && (
+              <>
+                <p className="text-[11px] text-zinc-500 mb-3">
+                  規則：股價盤整幅度在門檻內、且期間法人買超總量大於賣超總量，在清單股票近 {backtestMonths} 個月內首次觸發當天視為訊號，計算訊號後 N 個交易日的價格報酬。
+                </p>
+                <div className="grid grid-cols-3 gap-2.5 mb-4">
+                  {HOLD_DAYS.map((h) => {
+                    const s = backtestSummary[h];
+                    const positive = s.avgReturn !== null && s.avgReturn >= 0;
+                    return (
+                      <div key={h} className="rounded-xl border border-zinc-800 bg-[#101318] p-3">
+                        <div className="text-[11px] text-zinc-500 mb-1.5">訊號後 {h} 個交易日</div>
+                        <div className={`mono text-lg font-semibold ${positive ? "text-emerald-400" : "text-red-400"}`}>
+                          {s.avgReturn !== null ? `${s.avgReturn >= 0 ? "+" : ""}${s.avgReturn.toFixed(1)}%` : "—"}
+                        </div>
+                        <div className="text-[11px] text-zinc-500 mt-1">
+                          勝率 {s.winRate !== null ? `${s.winRate.toFixed(0)}%` : "—"} · {s.count} 筆訊號
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {sortedSignals.length === 0 ? (
+                  <div className="text-center text-zinc-600 text-sm py-6 border border-zinc-800 rounded-xl">
+                    近 {backtestMonths} 個月內，目前的條件在清單中沒有觸發任何訊號 — 可以試著放寬盤整幅度上限
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-zinc-800 overflow-hidden">
+                    <div className="overflow-x-auto">
+                      <table className="w-full border-collapse">
+                        <thead>
+                          <tr className="border-b border-zinc-800 bg-[#0D1014]">
+                            <th className="px-2 py-2 text-left text-[11px] font-medium text-zinc-500">股票</th>
+                            <th
+                              className="px-2 py-2 text-left text-[11px] font-medium text-zinc-500 cursor-pointer select-none hover:text-zinc-300"
+                              onClick={() => setBacktestSortDir((d) => (d === "asc" ? "desc" : "asc"))}
+                            >
+                              訊號日期 {backtestSortDir === "asc" ? <span className="inline-block">▴</span> : <span className="inline-block">▾</span>}
+                            </th>
+                            <th className="px-2 py-2 text-left text-[11px] font-medium text-zinc-500">進場價</th>
+                            <th className="px-2 py-2 text-left text-[11px] font-medium text-zinc-500">盤整%</th>
+                            {HOLD_DAYS.map((h) => (
+                              <th key={h} className="px-2 py-2 text-left text-[11px] font-medium text-zinc-500">
+                                {h}日報酬
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {sortedSignals.map((s, idx) => (
+                            <tr key={`${s.stockId}-${s.date}-${idx}`} className="border-b border-zinc-900 last:border-0 hover:bg-zinc-900/30 transition-colors">
+                              <td className="px-2 py-2.5 whitespace-nowrap">
+                                <div className="text-sm text-zinc-100 font-medium">{s.name}</div>
+                                <div className="text-[10px] text-zinc-500 mono">{s.stockId}</div>
+                              </td>
+                              <td className="px-2 py-2.5 mono text-xs text-zinc-300">{s.date}</td>
+                              <td className="px-2 py-2.5 mono text-xs text-zinc-300">{s.entryClose.toFixed(2)}</td>
+                              <td className="px-2 py-2.5 mono text-xs text-cyan-300">{s.consolidationPct.toFixed(1)}%</td>
+                              {HOLD_DAYS.map((h) => {
+                                const v = s.fwd[h];
+                                return (
+                                  <td
+                                    key={h}
+                                    className={`px-2 py-2.5 mono text-xs ${
+                                      v === null || v === undefined ? "text-zinc-700" : v >= 0 ? "text-emerald-400" : "text-red-400"
+                                    }`}
+                                  >
+                                    {v === null || v === undefined ? "尚無資料" : `${v >= 0 ? "+" : ""}${v.toFixed(1)}%`}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        <p className="mt-5 text-[11px] text-zinc-700 leading-relaxed">
+          「盤整幅度」為期間最高與最低價的區間寬度；「買超天數比」為法人合計（外資+投信+自營）淨買超的天數佔比。歷史回測樣本數通常很少，僅供參考，純數據篩選工具，非投資建議，進場前請自行確認基本面與最新籌碼。
+        </p>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
